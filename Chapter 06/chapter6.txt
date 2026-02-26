@@ -1,0 +1,132 @@
+Identifying and deleting unused disks
+In this subsection, we will learn how to identify and delete unused disks, i.e., disks that are not 
+attached to any virtual machine or specific job.
+
+Note: If you think one or more disks might have been kept for a specific reason 
+(while the right thing to do would have been a plain backup), we recommend using 
+tagging and snoozing methods before proceeding with deletion, as this may cause 
+disruption.
+
+Let us see how each cloud provider’s CLI tackles the job.
+
+AWS
+In AWS, Elastic Block Store (EBS) volumes often remain attached even after instances are 
+deleted. Use the AWS CLI to find and delete unattached volumes:
+aws ec2 describe-volumes \
+  --filters Name=status,Values=available \
+  --query "Volumes[*].VolumeId" --output text | \
+  xargs -n1 aws ec2 delete-volume --volume-id
+
+Azure
+Unmanaged and managed disks not attached to a VM still incur costs:
+az disk list --query "[?managedBy==null].id" -o tsv | \
+  xargs -n1 az disk delete --yes –ids
+
+GCP
+Use the following gcloud command to delete unattached persistent disks:
+gcloud compute disks list --filter="-users:*" --format="value(name,zone)" | \
+  while read disk zone; do
+    gcloud compute disks delete $disk --zone=$zone --quiet
+  done
+
+
+
+Removing bloated storage and old backups
+Backups, logs, and temp files often grow beyond useful limits. Identify and prune these 
+regularly.
+
+AWS (Snapshots and S3)
+Find and delete EBS snapshots older than 30 days:
+aws ec2 describe-snapshots --owner-ids self \
+  --query "Snapshots[?StartTime<'$(date -d '30 days ago' --utc +%Y-%m-
+%dT%H:%M:%SZ')'].SnapshotId" --output text | \
+  xargs -n1 aws ec2 delete-snapshot --snapshot-id
+
+Azure (Backups and Blobs)
+Remove blob backups older than 30 days:
+az storage blob delete-batch \
+  --account-name <account_name> \
+  --source <container_name> \
+  --pattern "*.bak" \
+  --if-unmodified-since $(date -d '30 days ago' -I)
+
+GCP (Snapshots and Buckets)
+Delete Compute Engine snapshots older than 30 days:
+gcloud compute snapshots list --filter="creationTimestamp<$(date -d '30 days ago' 
++%Y-%m-%d)" --format="value(name)" | \
+  xargs -n1 gcloud compute snapshots delete –quiet
+
+
+
+Cleaning up abandoned IPs and load balancers
+Idle load balancers and static IPs add unnecessary cost. They are not very expensive, but over 
+time, they accumulate unnecessary charges and occupy resources of no value, also adding 
+complexity to your virtual datacenter. Let us see how to find and delete them across the cloud 
+providers.
+
+AWS
+Commands to clean-up public IP addresses are as follows:
+aws ec2 describe-addresses --query "Addresses[?AssociationId==null].PublicIp" --
+output text | \
+  xargs -n1 aws ec2 release-address --public-ip
+
+Azure
+Commands to clean-up public IP addresses are as follows:
+az network public-ip list --query "[?ipConfiguration==null].id" -o tsv | \
+  xargs -n1 az network public-ip delete –ids
+
+GCP
+Commands to clean up public IP addresses are as follows:
+gcloud compute addresses list --filter="status:RESERVED AND users:[]" --
+format="value(name,region)" | \
+  while read name region; do
+    gcloud compute addresses delete $name --region=$region --quiet
+  done
+
+Make sure, before you delete any public IP, that it is not used or embedded in any workflow or 
+application, as the deletion releases the address for repurposing.
+
+
+Leftover VM image search
+To identify them, you can use the following CLI commands, each for its cloud provider.
+
+AWS
+The command to search for unused VM images in AWS is:
+aws ec2 describe-images --owners self --query 
+"Images[?State=='available'].[ImageId,Name]"
+
+Azure
+The command to search for unused VM images in Azure is: 
+az snapshot list --query "[?timeCreated<'$(date -d '90 days ago' -I)'].[name,id]" -o 
+table
+
+GCP
+The command to search for unused VM images in GCP is: 
+gcloud compute images list --no-standard-images --filter="status=READY" --
+format="table(name,creationTimestamp)"
+
+
+Example: Investigating a storage spike
+Imagine your monthly Azure bill shows a sudden 3x increase in storage costs. You open Azure 
+Cost Analysis, filter by daily cost and service type, and find that one blob storage account has 
+massive data operations. Drilling down, you discover millions of read/write operations due to a 
+bug in a development application repeatedly saving files in a loop.
+To verify via CLI:
+az monitor metrics list --resource 
+/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Storage/storageAccounts/
+<account> \
+  --metric totalRequests --interval PT1H --aggregation Total
+
+Once the root cause is fixed, configure alerts to avoid this again:
+az monitor metrics alert create --name StorageOpsSpike --resource-group <rg> \
+  --scopes 
+/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Storage/storageAccounts/
+<account> \
+  --condition "totalRequests > 1000000" --description "Abnormal storage ops"
+
+In AWS, you would use CloudWatch metrics filtered by BucketName and operation type. For 
+GCP, you would analyze storage.googleapis.com/api/request_count metrics via the 
+monitoring API or query historical usage in BigQuery.
+Early detection and proactive alerting help teams fix root causes quickly and avoid surprise 
+bills at the end of the month.
+

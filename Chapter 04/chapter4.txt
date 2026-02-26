@@ -1,0 +1,332 @@
+In this example, we will query the last 24 hours of Azure Monitor metrics and predict the next 
+IOPS spike using a simple seasonality rule. This can become a much more sophisticated ML 
+prediction. It then checks if predicted IOPS exceeds the threshold and finally resizes the volume 
+(scale-up) using Azure CLI:
+#!/usr/bin/env python3
+"""
+Azure NetApp Files IOPS-based autoscaler 
+
+Requirements:
+- Python 3.9+
+- Azure CLI logged in (`az login`)
+- Permissions:
+  * Microsoft.Insights/metrics/read
+  * Microsoft.NetApp/netAppAccounts/capacityPools/volumes/read
+  * Microsoft.NetApp/netAppAccounts/capacityPools/volumes/write
+"""
+
+import subprocess
+import json
+import datetime
+import time
+import sys
+import logging
+import statistics
+from typing import List
+
+# =========================
+# CONFIGURATION
+# =========================
+
+SUBSCRIPTION_ID = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+
+RESOURCE_GROUP = "myResourceGroup"
+ACCOUNT_NAME = "myNetAppAccount"
+POOL_NAME = "myCapacityPool"
+VOLUME_NAME = "myVolume"
+
+# Metric & forecasting
+METRIC_NAME = "VolumeIOPS"     # verify via az monitor metrics list-definitions
+LOOKBACK_HOURS = 24
+METRIC_INTERVAL = "PT1H"
+SEASONAL_MULTIPLIER = 1.20
+
+# Scaling thresholds
+IOPS_SCALE_UP_THRESHOLD = 2000
+SCALE_UP_GB = 200
+
+# Guardrails
+MIN_VOLUME_GB = 100
+MAX_VOLUME_GB = 10240
+VOLUME_INCREMENT_GB = 100
+COOLDOWN_HOURS = 6
+
+# Logging
+LOG_LEVEL = logging.INFO
+
+# =========================
+# LOGGING
+# =========================
+
+logging.basicConfig(
+    level=LOG_LEVEL,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
+
+# =========================
+# HELPERS
+# =========================
+
+def run_az(cmd: List[str]) -> dict:
+    try:
+        output = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+        return json.loads(output)
+    except subprocess.CalledProcessError as e:
+        logging.error("Azure CLI error: %s", e.output.decode())
+        sys.exit(1)
+
+
+def get_resource_id() -> str:
+    return (
+        f"/subscriptions/{SUBSCRIPTION_ID}"
+        f"/resourceGroups/{RESOURCE_GROUP}"
+        f"/providers/Microsoft.NetApp"
+        f"/netAppAccounts/{ACCOUNT_NAME}"
+        f"/capacityPools/{POOL_NAME}"
+        f"/volumes/{VOLUME_NAME}"
+    )
+
+
+# =========================
+# METRICS
+# =========================
+
+def get_iops_metrics() -> List[float]:
+    end_time = datetime.datetime.utcnow()
+    start_time = end_time - datetime.timedelta(hours=LOOKBACK_HOURS)
+
+    data = run_az([
+        "az", "monitor", "metrics", "list",
+        "--resource", get_resource_id(),
+        "--metric", METRIC_NAME,
+        "--interval", METRIC_INTERVAL,
+        "--start-time", start_time.isoformat() + "Z",
+        "--end-time", end_time.isoformat() + "Z",
+        "--aggregation", "Average",
+        "--output", "json"
+    ])
+
+    points = data["value"][0]["timeseries"][0]["data"]
+    values = [p["average"] for p in points if p.get("average") is not None]
+
+    logging.info("Collected %d IOPS datapoints", len(values))
+    return values
+
+
+# =========================
+# FORECAST
+# =========================
+
+def forecast_iops(history: List[float]) -> float:
+    if len(history) < 3:
+        logging.warning("Insufficient data points for forecasting")
+        return 0.0
+
+    baseline = statistics.mean(history)
+    predicted = baseline * SEASONAL_MULTIPLIER
+
+    logging.info(
+        "Baseline IOPS %.1f → Forecast %.1f",
+        baseline, predicted
+    )
+    return predicted
+
+
+# =========================
+# VOLUME OPS
+# =========================
+
+def get_current_volume_size_gb() -> int:
+    result = run_az([
+        "az", "netappfiles", "volume", "show",
+        "--resource-group", RESOURCE_GROUP,
+        "--account-name", ACCOUNT_NAME,
+        "--pool-name", POOL_NAME,
+        "--name", VOLUME_NAME,
+        "--query", "usageThreshold",
+        "--output", "json"
+    ])
+
+    return int(result) // (1024 ** 3)
+
+
+def get_last_resize_time() -> datetime.datetime | None:
+    result = run_az([
+        "az", "netappfiles", "volume", "show",
+        "--resource-group", RESOURCE_GROUP,
+        "--account-name", ACCOUNT_NAME,
+        "--pool-name", POOL_NAME,
+        "--name", VOLUME_NAME,
+        "--query", "tags.lastResized",
+        "--output", "json"
+    ])
+
+    if result:
+        return datetime.datetime.fromisoformat(result)
+    return None
+
+
+def resize_volume(new_size_gb: int):
+    now = datetime.datetime.utcnow().isoformat()
+
+    run_az([
+        "az", "netappfiles", "volume", "update",
+        "--resource-group", RESOURCE_GROUP,
+        "--account-name", ACCOUNT_NAME,
+        "--pool-name", POOL_NAME,
+        "--name", VOLUME_NAME,
+        "--usage-threshold", str(new_size_gb * 1024 ** 3),
+        "--set", f"tags.lastResized={now}"
+    ])
+
+    logging.info("Volume resized to %d GB", new_size_gb)
+
+
+# =========================
+# GUARDRAILS
+# =========================
+
+def apply_size_constraints(size_gb: int) -> int:
+    size_gb = max(size_gb, MIN_VOLUME_GB)
+    size_gb = min(size_gb, MAX_VOLUME_GB)
+
+    if size_gb % VOLUME_INCREMENT_GB != 0:
+        size_gb = (
+            (size_gb // VOLUME_INCREMENT_GB) + 1
+        ) * VOLUME_INCREMENT_GB
+
+    return size_gb
+
+
+def cooldown_expired(last_resize: datetime.datetime | None) -> bool:
+    if not last_resize:
+        return True
+
+    delta = datetime.datetime.utcnow() - last_resize
+    return delta >= datetime.timedelta(hours=COOLDOWN_HOURS)
+
+
+# =========================
+# MAIN
+# =========================
+
+def main():
+    logging.info("Starting ANF IOPS autoscaler")
+
+    history = get_iops_metrics()
+    if not history:
+        logging.warning("No IOPS data available, exiting")
+        return
+
+    predicted_iops = forecast_iops(history)
+
+    if predicted_iops <= IOPS_SCALE_UP_THRESHOLD:
+        logging.info("No scaling required")
+        return
+
+    last_resize = get_last_resize_time()
+    if not cooldown_expired(last_resize):
+        logging.info("Cooldown active, skipping resize")
+        return
+
+    current_size = get_current_volume_size_gb()
+    target_size = apply_size_constraints(
+        current_size + SCALE_UP_GB
+    )
+
+    if target_size == current_size:
+        logging.info("Already at constrained maximum size")
+        return
+
+    logging.info(
+        "Scaling volume from %d GB → %d GB",
+        current_size, target_size
+    )
+
+    resize_volume(target_size)
+
+
+if __name__ == "__main__":
+    main()
+
+This script is designed to demonstrate the approach. In production, you would use managed 
+identities for authentication, add logging and error handling, and possibly integrate with Azure 
+Functions for serverless automation and your ML data for best accuracy.
+
+
+Tutorial on GCP anomaly detection
+This example will guide you to set up and export billing data to BigQuery, then use BigQuery 
+SQL (with BigQuery ML) to train and run an anomaly detection model. Let us look at the steps:
+1.	Export cloud billing data to BigQuery.
+This step is a one-time setup (but runs automatically afterwards):
+a.	Go to Google Cloud Console | Billing.
+b.	Under Billing Export, choose BigQuery Export.
+c.	Select your billing account.
+d.	Choose a BigQuery dataset or create a new one.
+e.	Enable Detailed Cost Data export.
+After setup, Google Cloud automatically populates detailed billing line items in your 
+BigQuery table daily.
+You get a table like: my_billing_dataset.gcp_billing_export
+
+2.	Anomaly detection in BigQuery ML.
+Create a clean aggregated table:
+CREATE OR REPLACE TABLE my_billing_dataset.daily_project_cost AS
+SELECT
+  DATE(usage_start_time) AS usage_date,
+  project.id AS project_id,
+  SUM(cost) AS daily_cost
+FROM
+  my_billing_dataset.gcp_billing_export
+WHERE
+  usage_start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY)
+GROUP BY
+  usage_date, project_id
+ORDER BY
+  usage_date;
+
+3.	Train and predict with ARIMA_PLUS:
+CREATE OR REPLACE MODEL my_billing_dataset.project_cost_anomaly_model
+OPTIONS(
+  MODEL_TYPE='ARIMA_PLUS',
+  TIME_SERIES_TIMESTAMP_COL='usage_date',
+  TIME_SERIES_DATA_COL='daily_cost',
+  TIME_SERIES_ID_COL='project_id'
+) AS
+SELECT
+  usage_date,
+  daily_cost,
+  project_id
+FROM
+  my_billing_dataset.daily_project_cost;
+
+4.	Now, we run predictions and detect anomalies:
+BigQuery ML can forecast and highlight anomalies:
+CREATE OR REPLACE TABLE my_billing_dataset.project_cost_forecasts AS
+SELECT
+  *
+FROM
+  ML.FORECAST(
+    MODEL my_billing_dataset.project_cost_anomaly_model,
+    STRUCT(30 AS horizon, 0.8 AS confidence_level)
+  );
+
+5.	Check anomalies with:
+SELECT
+  forecast_timestamp,
+  project_id,
+  forecast_value,
+  prediction_interval_lower_bound,
+  prediction_interval_upper_bound,
+  ABS(forecast_value - prediction_interval_upper_bound) AS deviation
+FROM
+  my_billing_dataset.project_cost_forecasts
+WHERE
+  actual_value IS NOT NULL
+  AND (actual_value > prediction_interval_upper_bound OR actual_value < 
+prediction_interval_lower_bound)
+ORDER BY
+  deviation DESC;
+
+This query flags all time points where actual spend breaks the forecast confidence interval, which is the 
+anomaly detection we were looking for.
+

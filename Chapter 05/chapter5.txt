@@ -1,0 +1,196 @@
+AWS CLI Bulk Resize EC2 Instances
+To downsize EC2 instances, you must stop them, modify the instance type, and then start them 
+again.
+Also, ensure the new instance type is compatible with the instance’s AMI and availability zone. 
+The following are CLI commands for the AWS cloud:
+# Example list of instance IDs and new sizes
+# you must substitute with your own names
+instances=("i-example01" "i-example2")
+new_type="t3.medium"  # Example: downsizing to t3.medium
+
+for instance in "${instances[@]}"; do
+  echo "Stopping $instance..."
+  aws ec2 stop-instances --instance-ids $instance
+  aws ec2 wait instance-stopped --instance-ids $instance
+  
+  echo "Modifying $instance to $new_type..."
+  aws ec2 modify-instance-attribute --instance-id $instance --instance-type 
+"{\"Value\": \"$new_type\"}"
+  
+  echo "Starting $instance..."
+  aws ec2 start-instances --instance-ids $instance
+done
+
+Azure CLI Bulk Resize Virtual Machines
+In Azure, you can loop through a list of VMs and apply a new size using the az vm resize 
+command of the CLI:
+Use az vm list-sizes --location <region> to find valid VM sizes for your region and make 
+sure your subscription(s) have the relevant quota for them. The following bash shell script lets 
+you do a bulk resize of virtual machines:
+# Example list of VMs and resource group 
+# you must substitute with your own names
+vms=("vm1" "vm2")
+resource_group="myResourceGroup"
+new_size="Standard_B2s"
+
+for vm in "${vms[@]}"; do
+  echo "Resizing $vm..."
+  az vm deallocate --name $vm --resource-group $resource_group
+  az vm resize --name $vm --resource-group $resource_group --size $new_size
+  az vm start --name $vm --resource-group $resource_group
+done
+
+GCP CLI Bulk Resize Compute Engine Instances
+In GCP, you need to stop, set machine type, and start the VMs.
+GCP also supports custom machine types (e.g., custom-2-4096 for 2 vCPU and 4 GB RAM), 
+which is excellent to tailor your machine exactly to the needed performance.
+# Example list of instances
+# you must substitute with your own names
+instances=("vm-1" "vm-2")
+zone="us-central1-a"
+new_type="e2-medium"
+
+for instance in "${instances[@]}"; do
+  echo "Stopping $instance..."
+  gcloud compute instances stop $instance --zone=$zone
+  
+  echo "Resizing $instance to $new_type..."
+  gcloud compute instances set-machine-type $instance --zone=$zone --machine-
+type=$new_type
+  
+  echo "Starting $instance..."
+  gcloud compute instances start $instance --zone=$zone
+done
+
+These CLI commands help you target bulk resize when dealing with large numbers (for even 
+larger numbers, you might consider scripting with any IaC language).
+
+AWS scheduled and on-demand start/stop of EC2 instances
+Example use case:
+Turn off all EC2 dev instances every weekday at 8 PM and start them again at 8 AM with a 
+simple python script.
+Scheduled (using EventBridge + Lambda):
+import boto3
+ec2 = boto3.client('ec2')
+def lambda_handler(event, context):
+    filters = [{'Name': 'tag:Environment', 'Values': ['Dev']}]
+    instances = ec2.describe_instances(Filters=filters)
+    instance_ids = [i['InstanceId'] for r in instances['Reservations'] for i in 
+r['Instances']]  
+    if event['action'] == 'stop':
+        ec2.stop_instances(InstanceIds=instance_ids)
+    elif event['action'] == 'start':
+        ec2.start_instances(InstanceIds=instance_ids)
+
+Use EventBridge to trigger this Lambda with a cron rule and an input like { "action": "stop" 
+}.
+
+Azure scheduled VM shutdown via Automation account
+Example use case:
+Shut down non-production VMs every evening and allow on-demand restart. This is great for 
+developers and R&D teams that do not use VMs daily.
+Scheduled (using Azure Automation + Runbooks):
+$vmName = "dev-vm"
+$resourceGroup = "dev-rg"
+Stop-AzVM -Name $vmName -ResourceGroupName $resourceGroup -Force
+
+Configuration:
+*	Use Azure Automation account with a PowerShell Runbook.
+*	Schedule it using the Schedule blade.
+
+
+GCP scheduled shutdown of VMs via cloud scheduler with cloud functions
+Example use case:
+Automatically shut down marketing VMs during weekends and restart them on Monday 
+morning. Great policy for non-production environments, as in the python script below
+Scheduled (via Cloud Function + Scheduler):
+from googleapiclient import discovery
+from google.auth import default
+import logging
+import os
+
+logging.basicConfig(level=logging.INFO)
+
+PROJECT_ID = os.environ["PROJECT_ID"]
+ZONE = os.environ["ZONE"]
+INSTANCES = os.environ["INSTANCES"].split(",")
+
+def stop_vms(request):
+    """
+    Stops a list of Compute Engine VMs.
+    Safe to call multiple times (idempotent).
+    """
+
+    credentials, _ = default()
+    compute = discovery.build(
+        "compute", "v1", credentials=credentials, cache_discovery=False
+    )
+
+    stopped = []
+    skipped = []
+
+    for instance in INSTANCES:
+        instance = instance.strip()
+
+        try:
+            vm = compute.instances().get(
+                project=PROJECT_ID,
+                zone=ZONE,
+                instance=instance
+            ).execute()
+
+            status = vm["status"]
+
+            if status == "TERMINATED":
+                skipped.append(instance)
+                continue
+
+            compute.instances().stop(
+                project=PROJECT_ID,
+                zone=ZONE,
+                instance=instance
+            ).execute()
+
+            stopped.append(instance)
+
+        except Exception as e:
+            logging.error("Error stopping %s: %s", instance, e)
+
+    return {
+        "stopped": stopped,
+        "skipped": skipped,
+    }
+
+
+ENVIRONMENT VARIABLES
+PROJECT_ID=your-project-id
+ZONE=us-central1-a
+INSTANCES=marketing-vm-1,marketing-vm-2
+
+REQUIREMENTS
+google-api-python-client>=2.120.0
+google-auth>=2.29.0
+
+
+Deployment:
+gcloud functions deploy stop-vms \
+  --gen2 \
+  --runtime python311 \
+  --region us-central1 \
+  --entry-point stop_vms \
+  --trigger-http \
+  --allow-unauthenticated=false \
+  --set-env-vars PROJECT_ID=your-project-id,ZONE=us-central1-a,INSTANCES=marketing-vm-1,marketing-vm-2
+
+
+Set up cloud scheduler to trigger this function via HTTP on a cron schedule.
+gcloud scheduler jobs create http stop-marketing-vms \
+  --schedule="0 0 * * 6" \
+  --uri="https://REGION-PROJECT.cloudfunctions.net/stop-vms" \
+  --http-method=POST \
+  --oidc-service-account-email=FUNCTION_SA@PROJECT.iam.gserviceaccount.com
+
+
+On-demand:
+Allow teams to trigger the function via cloud console, gcloud CLI, or even integrate it into a 
+Slackbot.

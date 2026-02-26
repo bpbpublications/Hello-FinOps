@@ -1,0 +1,25 @@
+
+Tagging commands
+AWS
+Tags can be applied to most AWS resources using the create-tags command with --resources 
+and –tags:
+aws ec2 create-tags \
+  --resources i-0123456789abcdef0 \
+  --tags Key=Environment,Value=Production Key=Owner,Value=TeamA
+
+Azure
+Tags can also be managed via az tag for listing and cleaning up unused tags:
+az resource tag \
+  --resource-id 
+/subscriptions/xxxx/resourceGroups/myRG/providers/Microsoft.Compute/virtualMachines/m
+yVM \
+  --tags Environment=Production Owner=TeamA
+
+GCP
+You can also apply labels to buckets, Cloud Run, GKE clusters, etc. For IAM policies and 
+firewall rules, GCP has network tags (which are different from labels):
+gcloud compute instances add-labels my-vm \
+  --zone=us-central1-a \
+  --labels=environment=production,owner=teama
+
+

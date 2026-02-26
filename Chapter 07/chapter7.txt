@@ -1,0 +1,97 @@
+Resource requests and limits
+Setting appropriate CPU and memory requests and limits is the first step in avoiding 
+overallocation or under-utilization of node resources.
+Example with kubectl command:
+kubectl set resources deployment my-app \
+  --limits=cpu=500m,memory=512Mi \
+  --requests=cpu=200m,memory=256Mi
+
+Use kubectl describe pod to observe whether pods are being throttled (over-limited) or 
+terminated (under-requested).
+
+Horizontal Pod Autoscaler
+Kubernetes allows you to automatically scale the number of pod replicas based on CPU or 
+custom metrics.
+Create an HPA based on CPU utilization:
+kubectl autoscale deployment my-app --cpu-percent=50 --min=2 --max=10
+
+Check the HPA status:
+kubectl get hpa
+
+
+Vertical Pod Autoscaler
+The VPA automatically adjusts the CPU and memory requests of pods. This is ideal for 
+workloads with fluctuating resource demands but a consistent number of replicas.
+To install and apply a VPA, here is an example using a YAML file named my-vpa.yaml:
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: my-app-vpa
+spec:
+  targetRef:
+    apiVersion: "apps/v1"
+    kind:       Deployment
+    name:       my-app
+  updatePolicy:
+    updateMode: "Auto"
+
+Apply it with:
+kubectl apply -f my-vpa.yaml
+
+
+Node autoscaling and sustainability scheduler
+To improve efficiency and reduce carbon footprint, Kubernetes now integrates sustainability-
+aware scheduling (currently available through custom schedulers or GKE's sustainability 
+features).
+For example, in Google Kubernetes Engine (GKE), you can use GKE Autopilot with 
+sustainability settings that prefer carbon-friendly zones.
+
+Note: Make sure you consider latency among different zones and regions before 
+configuring the scheduler, as this might affect the application performance.
+
+In general, enable the Cluster Autoscaler to scale the number of nodes in response to pod 
+demand.
+
+On GKE (GCP): 
+gcloud container clusters update my-cluster \
+  --zone=us-central1-a \
+  --enable-autoscaling \
+  --min-nodes=1 \
+  --max-nodes=10 \
+  --node-pool=default-pool
+
+In GCP, autoscaling is enabled per node pool, not for the cluster as a whole.
+
+On EKS (AWS):
+eksctl create nodegroup --cluster my-cluster \
+  --name scaling-nodes --nodes 2 --nodes-min 1 --nodes-max 10 --asg-access
+
+Creates an EKS-managed node group with autoscaling enabled via its underlying Auto Scaling 
+Group (ASG).
+
+On AKS (Azure):
+az aks nodepool update --resource-group myRG --cluster-name myAKSCluster \
+  --name nodepool1 --enable-cluster-autoscaler --min-count 1 --max-count 10
+
+Enables cluster autoscaling on an existing AKS node pool.
+
+
+Scheduling optimizations
+Use taints, tolerations, and affinity rules to ensure optimal workload placement:
+*	Anti-affinity avoids overloading the same node.
+*	Pod priority/preemption ensures critical workloads are not starved.
+*	Node selectors guide workloads to cost-efficient or low-carbon nodes.
+Example of preferred node scheduling in the YAML file:
+nodeSelector:
+  cloud.google.com/gke-nodepool: green-nodes
+
+Sustainability considerations
+In GKE, sustainability insights are integrated into workload management. Google provides 
+APIs and dashboards that show carbon intensity for specific regions, allowing you to prefer 
+cleaner regions in scheduling policies.
+While AWS and Azure do not yet expose this natively in Kubernetes, you can align workloads 
+to greener regions based on vendor-supplied public data, and label them accordingly:
+kubectl label node <node-name> carbon-efficiency=high
+
+Then use affinity rules to schedule workloads onto such nodes.
+

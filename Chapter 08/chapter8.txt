@@ -1,0 +1,99 @@
+Savings Plans
+This is the most flexible option as it is not tied to a specific resource. With AWS at the 
+moment of writing, you can commit to a $/hour spend for 1 or 3 years. Compute SP covers EC2 
+(any family or region), Fargate, Lambda, EC2 Instance SP is narrower but slightly cheaper. 
+You can purchase from the Portal (Cost Management | Savings Plans | Purchase | choose type, 
+term, hourly commit, scope (organization if needed), or with the CLI, as in the example here:
+# Find offerings (narrow by term and payment option)
+aws savingsplans describe-savings-plans-offerings \
+  --payment-options NO_UPFRONT --plan-types COMPUTE_SP --terms P1Y
+
+# Purchase (example: $3/hour, 1 year)
+aws savingsplans create-savings-plan \
+  --savings-plan-offering-id <offering-id> \
+  --commitment "3" --upfront-payment-amount "0" --purchase-time "$(date -u +%Y-%m-
+%dT%H:%M:%SZ)"
+
+Reservations
+With Reservations, flexibility is limited, but the discount is typically higher, and common 
+targets at the moment of writing are EC2, RDS, ElastiCache, OpenSearch, and Redshift. With 
+Standard RI, you have the biggest discounts, while Convertible RI can be exchanged across 
+families, therefore offering more flexibility with fewer discounts. 
+You can purchase from the AWS portal (e.g., EC2 | Reserved Instances | Purchase) or with the 
+CLI, as in the example here:
+# EC2 RI
+aws ec2 describe-reserved-instances-offerings --instance-type m6i.large --offering-
+class standard --term-years 1 --offering-type "No Upfront"
+aws ec2 purchase-reserved-instances-offering --reserved-instances-offering-id <id> --
+instance-count 5
+
+# RDS RI
+aws rds describe-reserved-db-instances-offerings --db-instance-class db.m6g.large --
+duration 31536000
+aws rds purchase-reserved-db-instances-offering --reserved-db-instances-offering-id 
+<id>
+
+
+Committed Use Discounts
+With Google Cloud Platform, at the moment of writing, you can buy Resource-based CUDs for 
+Compute Engine (vCPU, memory, GPUs, Local SSD) in a specific region, or Spend-based CUDs 
+for Google Kubernetes Engine (GKE) Autopilot, Cloud Run, Cloud Functions (commit to 
+$/hour at the billing account).
+
+Note: Starting July 15, 2025, Google Cloud will automatically enroll new or inactive 
+accounts into its simplified spend-based CUD pricing model with expanded 
+discounts, while existing accounts can opt in once, irreversibly.
+
+You can buy CUDs through the portal (Billing | Commitments | choose service -Compute 
+Engine CUD or spend-based | pick region/term/amount), or using the CLI, as in the example 
+here:
+# Commit 64 vCPU and 256 GB RAM for 1 year in us-central1
+gcloud compute commitments create my-cud \
+  --region=us-central1 --plan=12-month \
+  --resources VCPU=64,MEMORY=256
+AWS reservations and savings plan monitoring 
+To be able to monitor and assess your committed usage plans on AWS, you should use the 
+AWS Cost Explorer, along with the CLI and the Cost and Usage Report (CUR).
+For example, you might use Cost Explorer to navigate to RI utilization and coverage reports to 
+see what % of your Elastic Cloud Compute (EC2) usage was covered by RIs.
+The following is a CLI command example:
+aws ce get-reservation-utilization --time-period Start=$(date -d '30 days ago' +%Y-
+%m-%d),End=$(date +%Y-%m-%d)
+
+In Cost Explorer, you might want to view per-region or per-service breakdowns to detect 
+unused commitment, selecting Savings Plans Utilization and Coverage.
+CLI example:
+aws ce get-savings-plans-utilization --time-period Start=$(date -d '30 days ago' +%Y-
+%m-%d),End=$(date +%Y-%m-%d)
+
+Azure Reservations and Savings Plan monitoring
+Within Azure, your main tools are the Azure Cost Management + Billing blade and the Azure 
+Advisor blade, but there is also a very useful Power BI app that will help you check on your 
+usage (link at the end of this chapter).
+You can also build Kusto queries that will give you a specific reservation usage, as in the 
+example:
+ReservationDetails
+| where ReservationOrderId contains "virtualMachines"
+| summarize totalUsage = sum(UsageQuantity) by ReservationName
+
+For Savings Plans monitoring, navigate to the portal page Cost Management | Savings Plan 
+Utilization, and use its built-in graphs to assess effective use across resource groups or VM 
+series.
+
+GCP reservations monitoring
+To monitor GCP CUDs, you can work from the portal, via Billing Reports, or use BigQuery 
+export of billing data and even Looker Studio dashboards.
+The following example uses BigQuery export from Cloud Billing:
+SELECT
+  project.name,
+  sku.description,
+  cost,
+  usage_start_time,
+  cost_type,
+  credits
+FROM `my_billing_project.billing_export_table`
+WHERE cost_type = 'commitment'
+
+For dashboards, connect the BigQuery dataset to Looker Studio and filter by SKU or 
+Commitment ID.
+
